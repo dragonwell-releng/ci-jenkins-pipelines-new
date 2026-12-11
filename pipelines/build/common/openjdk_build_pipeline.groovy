@@ -232,6 +232,13 @@ class Build {
         // Use BUILD_REF override if specified
         vendorTestBranches = buildConfig.BUILD_REF ?: vendorTestBranches
 
+        def aqaBranch = 'master'
+        def useTestEnvProperties = false
+        if (buildConfig.SCM_REF && buildConfig.AQA_REF) {
+            aqaBranch = buildConfig.AQA_REF
+            useTestEnvProperties = true
+        }
+
         try {
             context.println 'Running smoke test'
             context.stage('smoke test') {
@@ -259,7 +266,11 @@ class Build {
                     DYNAMIC_COMPILE: "true",
                     VENDOR_TEST_REPOS: "${vendorTestRepos}",
                     VENDOR_TEST_BRANCHES: "${vendorTestBranches}",
-                    TIME_LIMIT: '1'
+                    OPENJ9_REPO: 'https://github.com/eclipse-openj9/openj9.git',
+                    OPENJ9_BRANCH: 'main',
+                    TIME_LIMIT: '1',
+                    ADOPTOPENJDK_BRANCH: "${aqaBranch}",
+                    USE_TESTENV_PROPERTIES: "${useTestEnvProperties}"
                 ]
 
                 def additionalTestParams = buildConfig.ADDITIONAL_TEST_PARAMS
@@ -393,7 +404,7 @@ def aqaAutoGen = Boolean.valueOf(buildConfig.AQA_AUTO_GEN as String)
                     context.string(name: 'JDK_VERSIONS', value: "${jobParams.JDK_VERSIONS}"),
                     context.string(name: 'PLATFORMS', value: "${jobParams.ARCH_OS_LIST}"),
                     context.string(name: 'PIPELINE_DISPLAY_NAME', value: "${displayName}"),
-                    context.booleanParam(name: 'AQA_AUTO_GEN', value: aqaAutoGen),
+                    context.booleanParam(name: 'AUTO_AQA_GEN', value: aqaAutoGen),
                     context.string(name: 'BUILD_TYPE', value: "${build_type}")
                 ],
                 wait: false,
@@ -854,6 +865,9 @@ def aqaAutoGen = Boolean.valueOf(buildConfig.AQA_AUTO_GEN as String)
                     fingerprintArtifacts: true,
                     target: 'workspace/target/',
                     flatten: true)
+
+                // Update the sbom metadata sha256 now that the SBOM has been signed
+                writeMetadata(versionInfo, false)
 
                 // Archive SBOM signatures in Jenkins
                 try {

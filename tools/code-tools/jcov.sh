@@ -8,9 +8,12 @@
 # currently builds tip and latest released version                #
 ###################################################################
 
+# For authenticated downloads, set JCOV_JENKINS_USER and JCOV_JENKINS_TOKEN.
+# JCOV_JAVATEST_FALLBACK_URL overrides the anonymous download URL.
 # shellcheck disable=SC2035,SC2155
 set -euo pipefail
 WORKSPACE=$PWD
+export SOURCE_DATE_EPOCH=0
 
 function hashArtifacts() {
   echo "Creating checksums all jcov*.tar.gz"
@@ -109,21 +112,44 @@ function getReadme() {
   echo $ASM_JARS""
   echo ""
   echo "In addition jtobserver.jar requires javatest.jar"
-  echo "You can get one at Adoptium: https://ci.adoptium.net/view/Dependencies/job/dependency_pipeline/lastSuccessfulBuild/artifact/jtharness/javatest.jar"
+  echo "You can get one at Adoptium (authentication required): https://ci.adoptium.net/view/Dependencies/job/dependency_pipeline/lastSuccessfulBuild/artifact/jtharness/javatest.jar"
   echo "Or build one from: https://github.com/openjdk/jtharness/"
 }
 
-function getJavatest() {
+function getJavatest() (
+  set +x
   local javatest=javatest.jar
+  local url=https://ci.adoptium.net/view/Dependencies/job/dependency_pipeline/lastSuccessfulBuild/artifact/jtharness/javatest.jar
+  local fallback_url="${JCOV_JAVATEST_FALLBACK_URL:-https://ci.adoptium.net/view/Dependencies/job/dependency_pipeline/lastSuccessfulBuild/artifact/jtharness/javatest.jar}"
   pushd build
-    if [ ! -e $javatest ] ; then
+    if [ ! -e "$javatest" ] ; then
       # For local usage you can build local javatest.jar by running javatest.sh
       # Then also the jtobserver.jar will be built
       # unsetting the javatestjar will exclude build of jtobserver
-      wget https://ci.adoptium.net/view/Dependencies/job/dependency_pipeline/lastSuccessfulBuild/artifact/jtharness/javatest.jar
+      local download
+      download=$(mktemp "./${javatest}.XXXXXX")
+      trap 'rm -f -- "$download"' EXIT
+      if [ -n "${JCOV_JENKINS_USER:-}" ] || [ -n "${JCOV_JENKINS_TOKEN:-}" ]; then
+        if [ -z "${JCOV_JENKINS_USER:-}" ] || [ -z "${JCOV_JENKINS_TOKEN:-}" ]; then
+          echo "Both JCOV_JENKINS_USER and JCOV_JENKINS_TOKEN are required for authentication" >&2
+          return 1
+        fi
+        local auth="${JCOV_JENKINS_USER}:${JCOV_JENKINS_TOKEN}"
+        if [[ "$auth" == *$'\n'* || "$auth" == *$'\r'* ]]; then
+          echo "Jenkins credentials must not contain newlines" >&2
+          return 1
+        fi
+        auth=${auth//\\/\\\\}
+        auth=${auth//\"/\\\"}
+        printf 'user = "%s"\n' "$auth" |
+          curl --disable --config - --fail --location --silent --show-error --output "$download" "$url"
+      else
+        curl --disable --fail --location --silent --show-error --output "$download" "$fallback_url"
+      fi
+      mv -- "$download" "$javatest"
     fi
   popd
-}
+)
 
 REPO_DIR="jcov"
 BUILD_PATH=JCOV_BUILD/
@@ -145,33 +171,36 @@ pushd $REPO_DIR
   latestRelease=`git tag -l  | sed "s/rc/b000/g" | sort -Vr  | sed "s/b000/rc/" | head -n 1`
   rc=$main_file-$latestRelease
 
-  # latest released
-  resetRepo "$latestRelease"
-  getAsmDeps "8.0.1"
-  getJavatest
-  pushd build
-    export JAVA_HOME="$jdk08"
-    ant $ASM_PROPS build
-  popd
-  pushd $BUILD_PATH/jcov*/
-    getReadme > readme.txt
-    tar -czf ../../$rc.tar.gz *.jar readme.txt
-  popd
-  echo "Manually renaming $rc.tar.gz  as $main_file.tar.gz to provide latest-stable-recommended file"
-  ln -fv $rc.tar.gz  $main_file.tar.gz
-  cleanRepo
+  if [ "${TIP_ONLY:-false}" != "true" ]; then
+    # latest released
+    resetRepo "$latestRelease"
+    getAsmDeps "8.0.1"
+    getJavatest
+    pushd build
+      export JAVA_HOME="$jdk08"
+      ant $ASM_PROPS build
+    popd
+    pushd $BUILD_PATH/jcov*/
+      getReadme > readme.txt
+      tar --mtime="@0" -czf ../../$rc.tar.gz *.jar readme.txt
+    popd
+    echo "Manually renaming $rc.tar.gz  as $main_file.tar.gz to provide latest-stable-recommended file"
+    ln -fv $rc.tar.gz  $main_file.tar.gz
+    cleanRepo
+  fi
 
   # tip
   resetRepo master
   getAsmDeps
+  getJavatest
   pushd build
     export JAVA_HOME="$jdk17"
-    ant $ASM_PROPS test | tee ../$main_file-$tip_shortened.tar.gz.txt || true
-    ant $ASM_PROPS build
+    ant -Djavatestjar="$PWD/javatest.jar" $ASM_PROPS test | tee ../$main_file-$tip_shortened.tar.gz.txt || true
+    ant -Djavatestjar="$PWD/javatest.jar" $ASM_PROPS build
   popd
   pushd $BUILD_PATH/jcov*/
     getReadme > readme.txt
-    tar -czf ../../$main_file-$tip_shortened.tar.gz *.jar readme.txt
+    tar --mtime="@0" -czf ../../$main_file-$tip_shortened.tar.gz *.jar readme.txt
   popd
   echo "Manually renaming $main_file-$tip_shortened.tar.gz as $main_file-tip..tar.gz to provide latest-unstable-recommended file"
   ln -fv $main_file-$tip_shortened.tar.gz $main_file-tip.tar.gz

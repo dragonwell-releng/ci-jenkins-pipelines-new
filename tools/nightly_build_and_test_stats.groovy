@@ -12,7 +12,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-/* groovylint-disable NestedBlockDepth */
+/* groovylint-disable NestedBlockDepth, MethodCount */
 
 import groovy.json.JsonSlurper
 import java.time.LocalDateTime
@@ -23,6 +23,104 @@ import java.time.temporal.ChronoUnit
 
 def noAqaTestsRunString() {
     return "No AQA tests run"
+}
+
+def getRemoteJckTargetGroups() {
+    return [sanity: "core", special: "core", extended: "core", dev: "dev"]
+}
+
+def createStatusCounts() {
+    return [success: 0, warning: 0, failure: 0]
+}
+
+def totalStatusCounts(Map counts) {
+    return counts.success + counts.warning + counts.failure
+}
+
+def mergeStatusCounts(Map targetCounts, Map sourceCounts) {
+    targetCounts.success += sourceCounts.success
+    targetCounts.warning += sourceCounts.warning
+    targetCounts.failure += sourceCounts.failure
+}
+
+def formatPassRatePercentage(Integer passed, Integer total) {
+    if (total == 0) {
+        return "0"
+    }
+    def tenths = ((passed * 1000L) + total.intdiv(2)).intdiv(total)
+    def wholePercent = tenths.intdiv(10)
+    def decimalDigit = tenths % 10
+    return decimalDigit == 0 ? "${wholePercent}" : "${wholePercent}.${decimalDigit}"
+}
+
+def formatStatusBreakdown(Map counts) {
+    def parts = []
+    if (counts.success > 0) {
+        parts << "${counts.success} :white_check_mark:"
+    }
+    if (counts.warning > 0) {
+        parts << "${counts.warning} :warning:"
+    }
+    if (counts.failure > 0) {
+        parts << "${counts.failure} :x:"
+    }
+    if (!parts) {
+        return ""
+    }
+    return "(${parts.join(' · ')})"
+}
+
+def formatPassRateSection(String label, Map counts) {
+    def total = totalStatusCounts(counts)
+    if (total == 0) {
+        return ""
+    }
+    return "${label}: ${formatPassRatePercentage(counts.success, total)}% ${formatStatusBreakdown(counts)}"
+}
+
+def formatAqaSummary(Map jobCounts, Map targetCounts, Map remoteCounts) {
+    def sections = []
+
+    def aqaSections = [
+        formatPassRateSection("Jobs", jobCounts),
+        formatPassRateSection("Targets", targetCounts)
+    ].findAll { it }
+    if (aqaSections) {
+        sections << "_AQA Tests: ${aqaSections.join(' ')}_"
+    }
+
+    def remoteSections = [
+        formatPassRateSection("Core", remoteCounts.core),
+        formatPassRateSection("Dev", remoteCounts.dev),
+        formatPassRateSection("Other", remoteCounts.other)
+    ].findAll { it }
+    if (remoteSections) {
+        sections << "_AQA Remote Tests: ${remoteSections.join(' ')}_"
+    }
+
+    if (!sections) {
+        return " _"+noAqaTestsRunString()+"._"
+    }
+
+    return "\n" + sections.join("\n")
+}
+
+def getRemoteJckTargetGroup(String target) {
+    return getRemoteJckTargetGroups().get(target, "other")
+}
+
+def incrementStatusCounts(Map counts, String buildResult) {
+    if (buildResult == "SUCCESS") {
+        counts.success += 1
+    } else if (buildResult == "UNSTABLE") {
+        counts.warning += 1
+    } else if (["FAILURE", "FAILED"].contains(buildResult)) {
+        counts.failure += 1
+    }
+}
+
+def isCountedRemoteJckBuildResult(String buildResult) {
+    return ["SUCCESS", "UNSTABLE", "FAILURE", "FAILED"].contains(buildResult)
 }
 
 def getPlatformConversionMap() {
@@ -299,8 +397,8 @@ def releaseToolOutput = callWgetSafely(wgetUrlForReleaseTool, cookieJar)
 
 // Return our best guess at the urls for the Weekly EA pipelines that generated builds from a specific tag.
 // Optionally only return the "latest".
-// This pipeline is expected to have attempted to build JDKs for all supported platforms.
-def getBuildUrls(String trssUrl, String variant, String featureRelease, String publishName, String scmRef, Boolean latestOnly, List requiredStatus, String cookieJar) {
+// Optionally require a specific platform in targetConfigurations.
+def getBuildUrls(String trssUrl, String variant, String featureRelease, String publishName, String scmRef, Boolean latestOnly, List requiredStatus, String cookieJar, String platform = "") {
     def functionBuildUrls = []
     def featureReleaseInt = (featureRelease == "aarch32-jdk8u" || featureRelease == "alpine-jdk8u") ? 8 : featureRelease.replaceAll("[a-z]","").toInteger()
     def pipelineName = "openjdk${featureReleaseInt}-pipeline"
@@ -320,6 +418,7 @@ def getBuildUrls(String trssUrl, String variant, String featureRelease, String p
             def buildScmRef = ""
             def containsX64AlpineLinux = false
             def containsVariant = false
+            def containsPlatform = !platform
             def releaseType = ""
 
             job.buildParams.each { buildParam ->
@@ -330,13 +429,17 @@ def getBuildUrls(String trssUrl, String variant, String featureRelease, String p
                 } else if (buildParam.name == "targetConfigurations") {
                     containsX64AlpineLinux = (buildParam.value.contains("x64AlpineLinux"))
                     containsVariant        = (buildParam.value.contains(variant))
+                    if (platform) {
+                        def targets = new JsonSlurper().parseText(buildParam.value)
+                        containsPlatform = targets[platform]?.contains(variant) ?: false
+                    }
                 } else if (buildParam.name == "releaseType") {
                     releaseType = buildParam.value
                 }
             }
 
             // Is there a job for the required tag?
-            if (releaseType == "Weekly" && containsVariant && overridePublishName == publishName && buildScmRef == scmRef && job.status != null && (requiredStatus.size() == 0 || requiredStatus.contains(job.status))) {
+            if (releaseType == "Weekly" && containsVariant && containsPlatform && overridePublishName == publishName && buildScmRef == scmRef && job.status != null && (requiredStatus.size() == 0 || requiredStatus.contains(job.status))) {
                 if (featureReleaseInt == 8) {
                     // alpine-jdk8u cannot be distinguished from jdk8u by the scmRef alone, so check for "x64AlpineLinux" in the targetConfiguration
                     if ((featureRelease == "alpine-jdk8u" && containsX64AlpineLinux) || (featureRelease != "alpine-jdk8u" && !containsX64AlpineLinux)) {
@@ -368,6 +471,71 @@ def getBuildUrls(String trssUrl, String variant, String featureRelease, String p
     return functionBuildUrls
 }
 
+def getPlatformBuildUrls(String trssUrl, String featureRelease, String variant, String pipelineId, String cookieJar) {
+    def buildUrls = [:]
+    if (!pipelineId) {
+        return buildUrls
+    }
+
+    def buildVariant = variant == "hotspot" ? "temurin" : variant
+    def buildVersion = ["aarch32-jdk8u", "alpine-jdk8u"].contains(featureRelease) ? "jdk8u" : featureRelease
+    def childBuilds = callWgetSafely("${trssUrl}/api/getChildBuilds?parentId=${pipelineId}", cookieJar)
+    if (!childBuilds) {
+        return buildUrls
+    }
+    def childBuildsJson = new JsonSlurper().parseText(childBuilds)
+    getPlatformConversionMap().each { platform, names ->
+        def latestTimestamp = -1
+        childBuildsJson.each { build ->
+            if (build.buildName == "${buildVersion}-${names[0]}-${buildVariant}" && build.buildUrl &&
+                (build.timestamp ?: 0) > latestTimestamp) {
+                buildUrls[platform] = build.buildUrl
+                latestTimestamp = build.timestamp ?: 0
+            }
+        }
+    }
+    return buildUrls
+}
+
+def formatMissingArtifacts(List missingAssets, Map buildUrls, String pipelineUrl) {
+    if (!missingAssets) {
+        return ""
+    }
+    def filesByPlatform = [:]
+    missingAssets.each { missing ->
+        // arch : imageType : fileType
+        def parts = missing.split("[ :]+")
+        if (!filesByPlatform.containsKey(parts[0])) {
+            filesByPlatform[parts[0]] = []
+        }
+        filesByPlatform[parts[0]].add(parts[1] + parts[2])
+    }
+    def message = " :"
+    filesByPlatform.each { platform, files ->
+        def buildUrl = buildUrls[platform] ?: pipelineUrl
+        def label = buildUrl ? "<${buildUrl}|${platform}>" : platform
+        message += "\n    *${label}*: ${files.join(', ')}"
+    }
+    return message
+}
+
+def getMissingArtifactBuildUrls(String trssUrl, String featureRelease, String buildVersion, String variant, String publishName, String scmRef, List missingAssets, String cookieJar) {
+    def urls = [:]
+    def childUrlsByPipeline = [:]
+    def platforms = missingAssets.collect { it.split("[ :]+")[0] }.unique()
+    platforms.each { platform ->
+        def pipelines = getBuildUrls(trssUrl, variant, featureRelease, publishName, scmRef, true, [], cookieJar, platform)
+        if (pipelines) {
+            def (pipelineUrl, pipelineId) = pipelines[0]
+            if (!childUrlsByPipeline.containsKey(pipelineId)) {
+                childUrlsByPipeline[pipelineId] = getPlatformBuildUrls(trssUrl, buildVersion, variant, pipelineId, cookieJar)
+            }
+            urls[platform] = childUrlsByPipeline[pipelineId][platform] ?: pipelineUrl
+        }
+    }
+    return urls
+}
+
 // Verify the given release contains all the expected assets
 def verifyReleaseContent(String version, String release, String variant, Map status) {
     echo "Verifying ${version} assets in release: ${release}"
@@ -386,8 +554,23 @@ def verifyReleaseContent(String version, String release, String variant, Map sta
     // Transform to browser URL for use in Slack message link
     status['assetsUrl'] = releaseAssetsUrl.replaceAll("api.github.com","github.com").replaceAll("/repos/","/").replaceAll("/tags/","/")
 
+    // curl wrapper: adds Authorization header only when GITHUB_TOKEN is set.
+    // Defined as a shell function so the token is never interpolated by Groovy.
+    def curlGitHub = { String extraArgs, String url ->
+        sh(script: """
+            github_curl() {
+                if [ -n "\${GITHUB_TOKEN}" ]; then
+                    curl -L -H "Authorization: token \${GITHUB_TOKEN}" \$@
+                else
+                    curl -L \$@
+                fi
+            }
+            github_curl ${extraArgs} ${url}
+        """, returnStatus: true)
+    }
+
     // Get list of assets, concatenate into a single string
-    def rc = sh(script: 'rm -f releaseAssets.json && curl -L -o releaseAssets.json '+releaseAssetsUrl, returnStatus: true)
+    def rc = curlGitHub('-o releaseAssets.json', releaseAssetsUrl)
     def releaseAssets = ""
     if (rc == 0) {
         releaseAssets = sh(script: "cat releaseAssets.json | grep '\"name\"' | tr '\\n' '#'", returnStdout: true)
@@ -410,7 +593,7 @@ def verifyReleaseContent(String version, String release, String variant, Map sta
         } else {
             def targetConfigPath = "${params.BUILD_CONFIG_URL}/${configFile}"
             echo "    Loading pipeline config file: ${targetConfigPath}"
-            rc = sh(script: "curl -LO ${targetConfigPath}", returnStatus: true)
+            rc = curlGitHub('--fail -O', targetConfigPath)
             if (rc != 0) {
                 echo "Error loading ${targetConfigPath}"
                 status['assets'] = "Error loading ${targetConfigPath}"
@@ -660,20 +843,27 @@ def getReproducibilityPercentage(String jdkVersion, String trssId, String trssUR
     }
 }
 
-// Get remote JCK target pass/fail counts for a single AQA_Test_Pipeline_JCK build.
-// Returns [failed, total] for completed targets only; null buildResult means still running.
+// Get remote JCK target grouped pass/warn/fail counts for a single AQA_Test_Pipeline_JCK build.
+// Returns counts for completed targets only; null buildResult means still running.
 def getRemoteJckResults(String trssUrl, String jckBuildUrl, Integer buildNum, String cookieJar) {
     def jckJson = callWgetSafely("${trssUrl}/api/getRemoteJckBuildInfo?url=${jckBuildUrl}\\&buildName=AQA_Test_Pipeline_JCK\\&buildNum=${buildNum}", cookieJar)
+    def groupedCounts = [core: createStatusCounts(), dev: createStatusCounts(), other: createStatusCounts()]
     if (jckJson.length() <= 2) {
-        return [0, 0]
+        return groupedCounts
     }
     def parsed = new JsonSlurper().parseText(jckJson)
     if (!(parsed instanceof List) || parsed.size() == 0) {
-        return [0, 0]
+        return groupedCounts
     }
-    def total  = parsed.count { it.buildResult != null }
-    def failed = parsed.count { it.buildResult != null && it.buildResult != 'SUCCESS' }
-    return [failed, total]
+
+    parsed.each { remoteJob ->
+        if (isCountedRemoteJckBuildResult(remoteJob.buildResult)) {
+            def group = getRemoteJckTargetGroup(remoteJob.target)
+            incrementStatusCounts(groupedCounts[group], remoteJob.buildResult)
+        }
+    }
+
+    return groupedCounts
 }
 
 // Get the Pipeline Test job results...
@@ -752,12 +942,9 @@ def getFailedTestSummary(String trssUrl, String variant, String featureRelease, 
         testVariant = "_${variant}_"
     }
 
-    def failedTestJobNum    = 0
-    def testJobTotal        = 0
-    def failedTestTargetNum = 0
-    def testTargetTotal     = 0
-    def remoteTargetFailed  = 0
-    def remoteTargetTotal   = 0
+    def testJobCounts = createStatusCounts()
+    def testTargetCounts = createStatusCounts()
+    def remoteTargetCounts = [core: createStatusCounts(), dev: createStatusCounts(), other: createStatusCounts()]
 
     // Find all "Done" or "Streaming" pipeline jobs for this release EA tag
     def buildUrls
@@ -772,10 +959,12 @@ def getFailedTestSummary(String trssUrl, String variant, String featureRelease, 
         buildUrls.each { buildUrlTuple ->
             (probableBuildUrl, probableBuildIdForTRSS, probableBuildStatus) = buildUrlTuple
             def testResults = getPipelineTestResults(trssUrl, featureRelease+"-pipeline", probableBuildUrl, probableBuildIdForTRSS, buildVariant, testVariant, cookieJar)
-            failedTestJobNum    += testResults.testJobFailure
-            testJobTotal        += testResults.testJobNumber
-            failedTestTargetNum += testResults.testTargetFailed
-            testTargetTotal     += (testResults.testTargetPassed + testResults.testTargetFailed)
+            testJobCounts.success += testResults.testJobSuccess
+            testJobCounts.warning += testResults.testJobUnstable
+            testJobCounts.failure += testResults.testJobFailure
+            // Disabled targets are excluded from pass-rate totals.
+            testTargetCounts.success += testResults.testTargetPassed
+            testTargetCounts.failure += testResults.testTargetFailed
 
             // Only temurin/hotspot pipelines run JCK; openj9 is intentionally excluded.
             if (variant == 'temurin' || variant == 'hotspot') {
@@ -783,51 +972,33 @@ def getFailedTestSummary(String trssUrl, String variant, String featureRelease, 
                 if (jckBuilds.length() > 2) {
                     def jckBuildsJson = new JsonSlurper().parseText(jckBuilds)
                     echo "Found ${jckBuildsJson.size()} AQA_Test_Pipeline_JCK build(s) under pipeline ${probableBuildIdForTRSS}"
-                    def pipelineJckFailed = 0
-                    def pipelineJckTotal  = 0
+                    def pipelineJckCounts = [core: createStatusCounts(), dev: createStatusCounts(), other: createStatusCounts()]
                     jckBuildsJson.each { jckBuild ->
                         if (jckBuild.buildResult != null) {
-                            def (jckFailed, jckTotal) = getRemoteJckResults(trssUrl, jckBuild.url, jckBuild.buildNum as Integer, cookieJar)
-                            pipelineJckFailed += jckFailed
-                            pipelineJckTotal  += jckTotal
-                            echo "  JCK build ${jckBuild.buildNum} (${jckBuild.buildResult}): remoteTargets failed=${jckFailed} total=${jckTotal}"
+                            def jckCounts = getRemoteJckResults(trssUrl, jckBuild.url, jckBuild.buildNum as Integer, cookieJar)
+                            mergeStatusCounts(pipelineJckCounts.core, jckCounts.core)
+                            mergeStatusCounts(pipelineJckCounts.dev, jckCounts.dev)
+                            mergeStatusCounts(pipelineJckCounts.other, jckCounts.other)
+                            echo "  JCK build ${jckBuild.buildNum} (${jckBuild.buildResult}): remoteTargets core=${jckCounts.core} dev=${jckCounts.dev} other=${jckCounts.other}"
                         }
                     }
-                    remoteTargetFailed += pipelineJckFailed
-                    remoteTargetTotal  += pipelineJckTotal
-                    echo "JCK RemoteTargets for pipeline ${probableBuildIdForTRSS}: failed=${pipelineJckFailed} total=${pipelineJckTotal}"
+                    mergeStatusCounts(remoteTargetCounts.core, pipelineJckCounts.core)
+                    mergeStatusCounts(remoteTargetCounts.dev, pipelineJckCounts.dev)
+                    mergeStatusCounts(remoteTargetCounts.other, pipelineJckCounts.other)
+                    echo "JCK RemoteTargets for pipeline ${probableBuildIdForTRSS}: core=${pipelineJckCounts.core} dev=${pipelineJckCounts.dev} other=${pipelineJckCounts.other}"
                 }
             }
         }
     }
 
-    if (testJobTotal == 0 && remoteTargetTotal == 0) {
-        return " _"+noAqaTestsRunString()+"._"
-    } else if ((failedTestJobNum + failedTestTargetNum + remoteTargetFailed) == 0) {
-        def successMsg = "\n_AQA tests successful: "+testJobTotal+" jobs & "+testTargetTotal+" targets run."
-        if (remoteTargetTotal > 0) {
-            successMsg += " RemoteTargets=0/"+remoteTargetTotal
-        }
-        successMsg += "_"
-        return successMsg
-    } else {
-        def summary = "\n_AQA test failures:"
-        if (failedTestJobNum > 0) {
-            summary += " TestJobs="+failedTestJobNum+"/"+testJobTotal
-        }
-        if (failedTestTargetNum > 0) {
-            summary += " TestTargets="+failedTestTargetNum+"/"+testTargetTotal
-        }
-        if (remoteTargetTotal > 0) {
-            summary += " RemoteTargets="+remoteTargetFailed+"/"+remoteTargetTotal
-        }
-        summary += "._"
-        return summary
-    }
+    return formatAqaSummary(testJobCounts, testTargetCounts, remoteTargetCounts)
 }
 
 
 node('worker') {
+    def githubTokenCredentialId = params.GITHUB_TOKEN_CREDENTIAL ?: ''
+    def credList = githubTokenCredentialId ? [string(credentialsId: githubTokenCredentialId, variable: 'GITHUB_TOKEN')] : []
+    withCredentials(credList) {
     try{
         // Create a cookie jar file with the current Jenkins session cookie
         // This allows wget to authenticate using the running job's session
@@ -1265,6 +1436,12 @@ node('worker') {
                     def missingMsg = ""
                     def missingAssets = []
                     if (status['assets'] != 'Complete') {
+                        if (nonTagBuildReleases.contains(featureRelease)) {
+                            def buildUrls = getBuildUrls(trssUrl, variant, featureRelease, "", "", true, [], cookieJar)
+                            if (buildUrls.size() > 0) {
+                                (probableBuildUrl, probableBuildIdForTRSS, probableBuildStatus) = buildUrls[0]
+                            }
+                        }
                         slackColor = 'danger'
                         health = "Unhealthy"
                         errorMsg += "\nArtifact status: "+status['assets']
@@ -1278,28 +1455,13 @@ node('worker') {
 
                     // Print out formatted missing artifacts if any missing
                     if (missingAssets.size() > 0) {
-                        missingMsg += " :"
-                        // Collate by arch, array is sequenced by architecture
-                        def archName = ""
-                        def missingFiles = ""
-                        missingAssets.each { missing ->
-                            // arch : imageType : fileType
-                            def missingFile = missing.split("[ :]+")
-                            if (missingFile[0] != archName) {
-                                if (archName != "") {
-                                    missingMsg += "\n    *${archName}*: ${missingFiles}"
-                                    echo "===> ${missingMsg}"
-                                }
-                                archName = missingFile[0]
-                                missingFiles = missingFile[1]+missingFile[2]
-                            } else {
-                                missingFiles += ", "+missingFile[1]+missingFile[2]
-                            }
-                        }
-                        if (missingFiles != "") {
-                            missingMsg += "\n    *${archName}*: ${missingFiles}"
-                            echo "===> ${missingMsg}"
-                        }
+                        def buildVersion = tipReleases.contains(featureRelease) ? "jdk" : featureRelease
+                        def nonTagBuild = nonTagBuildReleases.contains(featureRelease)
+                        def publishName = nonTagBuild ? "" : status['expectedReleaseName'].replaceAll("-beta", "")
+                        def scmRef = nonTagBuild ? "" : status['upstreamTag']+"_adopt"
+                        def platformBuildUrls = getMissingArtifactBuildUrls(trssUrl, featureRelease, buildVersion, variant, publishName, scmRef, missingAssets, cookieJar)
+                        missingMsg = formatMissingArtifacts(missingAssets, platformBuildUrls, "")
+                        echo "===> ${missingMsg}"
                     }
 
                     def releaseLink = "<" + status['assetsUrl'] + "|${releaseName}>"
@@ -1315,5 +1477,5 @@ node('worker') {
         sh "rm -f '${WORKSPACE}/.jenkins-cookies' || true"
         cleanWs notFailBuild: true
     }
+    } // withCredentials
 }
-

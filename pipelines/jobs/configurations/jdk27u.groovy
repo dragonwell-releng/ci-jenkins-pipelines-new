@@ -1,7 +1,4 @@
 targetConfigurations = [
-        'x64Mac'      : [
-                'temurin'
-        ],
         'x64Linux'    : [
                 'temurin'
         ],
@@ -27,14 +24,27 @@ targetConfigurations = [
                 'temurin'
         ],
         'aarch64Linux': [
+                'hotspot',
                 'temurin'
         ],
         'aarch64Mac': [
                 'temurin'
         ],
+        'arm32Linux'  : [
+                'hotspot'
+        ],
         'riscv64Linux': [
                 'temurin'
         ]
+]
+
+// scmReferences to use for weekly release build
+weekly_release_scmReferences = [
+        'hotspot'        : '',
+        'temurin'        : '',
+        'openj9'         : '',
+        'corretto'       : '',
+        'dragonwell'     : ''
 ]
 
 return this
